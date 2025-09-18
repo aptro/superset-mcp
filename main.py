@@ -1908,6 +1908,15 @@ async def superset_dataset_create_from_sql(
     return await make_api_request(ctx, "post", "/api/v1/dataset/", data=payload)
 
 
-if __name__ == "__main__":
+def main():
+    """Main entry point for the superset-mcp CLI."""
     logger.info("Starting Superset MCP server...")
     mcp.run()
+
+
+if __name__ == "__main__":
+    main()
+
+
+if __name__ == "__main__":
+    main()
