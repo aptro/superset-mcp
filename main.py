@@ -11,6 +11,7 @@ from typing import (
 )
 import os
 import httpx
+from urllib.parse import urlparse
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import wraps
@@ -24,6 +25,7 @@ from mcp.server.fastmcp import FastMCP, Context
 from dotenv import load_dotenv
 import json
 import logging
+import truststore
 
 logging.basicConfig(
     level=logging.INFO,
@@ -101,8 +103,24 @@ async def superset_lifespan(server: FastMCP) -> AsyncIterator[SupersetContext]:
     """Manage application lifecycle for Superset integration"""
     logger.info("Initializing Superset context...")
 
-    # Create HTTP client
-    client = httpx.AsyncClient(base_url=SUPERSET_BASE_URL, timeout=30.0)
+    # Parse the base URL to determine if SSL is needed
+    parsed_url = urlparse(SUPERSET_BASE_URL)
+
+    # Create HTTP client with SSL context only for HTTPS URLs
+    if parsed_url.scheme == 'https':
+        # Create SSL context using truststore for native OS certificate integration
+        ssl_context = truststore.SSLContext()
+        client = httpx.AsyncClient(
+            base_url=SUPERSET_BASE_URL,
+            timeout=30.0,
+            verify=ssl_context
+        )
+    else:
+        # For HTTP, no SSL verification needed
+        client = httpx.AsyncClient(
+            base_url=SUPERSET_BASE_URL,
+            timeout=30.0
+        )
 
     # Create context
     ctx = SupersetContext(client=client, base_url=SUPERSET_BASE_URL, app=app)
