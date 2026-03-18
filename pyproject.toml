@@ -20,6 +20,7 @@ dependencies = [
     "mcp[cli]>=1.4.0",
     "uvicorn>=0.34.0",
     "python-dotenv>=1.0.0",
+    "truststore>=0.10.0",
 ]
 
 [project.urls]

@@ -24,6 +24,7 @@ from mcp.server.fastmcp import FastMCP, Context
 from dotenv import load_dotenv
 import json
 import logging
+import truststore
 
 logging.basicConfig(
     level=logging.INFO,
@@ -101,8 +102,15 @@ async def superset_lifespan(server: FastMCP) -> AsyncIterator[SupersetContext]:
     """Manage application lifecycle for Superset integration"""
     logger.info("Initializing Superset context...")
 
-    # Create HTTP client
-    client = httpx.AsyncClient(base_url=SUPERSET_BASE_URL, timeout=30.0)
+    # Create SSL context using truststore for native OS certificate integration
+    ssl_context = truststore.SSLContext()
+
+    # Create HTTP client with truststore SSL context
+    client = httpx.AsyncClient(
+        base_url=SUPERSET_BASE_URL,
+        timeout=30.0,
+        verify=ssl_context
+    )
 
     # Create context
     ctx = SupersetContext(client=client, base_url=SUPERSET_BASE_URL, app=app)
