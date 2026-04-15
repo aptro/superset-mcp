@@ -248,9 +248,17 @@ class UserIdentityMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] == "http":
-            headers = dict(scope.get("headers", []))
+            raw_headers = scope.get("headers", [])
+            headers = dict(raw_headers)
             email_bytes = headers.get(b"x-forwarded-email", b"")
             email = email_bytes.decode() if email_bytes else None
+            method = scope.get("method", "?")
+            path = scope.get("path", "?")
+            header_names = [k.decode() for k, v in raw_headers]
+            if email:
+                logger.info(f"[identity] {method} {path} X-Forwarded-Email: {email}")
+            else:
+                logger.info(f"[identity] {method} {path} no X-Forwarded-Email (headers: {header_names})")
             token = _current_user_email.set(email)
             try:
                 await self.app(scope, receive, send)
