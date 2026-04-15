@@ -255,10 +255,12 @@ class UserIdentityMiddleware:
             method = scope.get("method", "?")
             path = scope.get("path", "?")
             header_names = [k.decode() for k, v in raw_headers]
+            claim_keys = headers.get(b"x-proxy-claim-keys", b"").decode()
+            proxy_sub = headers.get(b"x-proxy-subject", b"").decode()
             if email:
                 logger.info(f"[identity] {method} {path} X-Forwarded-Email: {email}")
             else:
-                logger.info(f"[identity] {method} {path} no X-Forwarded-Email (headers: {header_names})")
+                logger.info(f"[identity] {method} {path} no X-Forwarded-Email (claim-keys={claim_keys} sub={proxy_sub})")
             token = _current_user_email.set(email)
             try:
                 await self.app(scope, receive, send)
