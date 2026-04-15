@@ -214,21 +214,29 @@ async def get_impersonated_token(
     return None
 
 
-class RootToSseMiddleware:
-    """Rewrite GET / to GET /sse so MCP clients that connect to the root URL
-    reach the SSE endpoint (mcp.sse_app() serves at /sse, not /)."""
+class SseProxyFixMiddleware:
+    """Fix two issues when running behind mcp-auth-proxy in Docker:
+
+    1. Rewrite GET / → GET /sse so MCP clients that connect to the root URL
+       reach the SSE endpoint (mcp.sse_app() serves at /sse, not /).
+    2. Normalize the Host header to localhost:<port> so the MCP SDK's
+       host validation accepts it (Docker sets it to the container name).
+    """
 
     def __init__(self, app: ASGIApp):
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
-        if (
-            scope["type"] == "http"
-            and scope.get("method") == "GET"
-            and scope.get("path") == "/"
-        ):
+        if scope["type"] == "http":
             scope = dict(scope)
-            scope["path"] = "/sse"
+            if scope.get("method") == "GET" and scope.get("path") == "/":
+                scope["path"] = "/sse"
+            server = scope.get("server")
+            if server:
+                host_value = f"localhost:{server[1]}".encode()
+                scope["headers"] = [
+                    (k, v) for k, v in scope.get("headers", []) if k != b"host"
+                ] + [(b"host", host_value)]
         await self.app(scope, receive, send)
 
 
@@ -2004,7 +2012,7 @@ def run():
         mcp.run()
     else:
         sse_app = mcp.sse_app()
-        wrapped = UserIdentityMiddleware(RootToSseMiddleware(sse_app))
+        wrapped = UserIdentityMiddleware(SseProxyFixMiddleware(sse_app))
         uvicorn.run(wrapped, host=args.host, port=args.port)
 
 
