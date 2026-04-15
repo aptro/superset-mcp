@@ -64,7 +64,9 @@ SUPERSET_BASE_URL = os.getenv("SUPERSET_BASE_URL", "http://localhost:8088")
 SUPERSET_USERNAME = os.getenv("SUPERSET_USERNAME")
 SUPERSET_PASSWORD = os.getenv("SUPERSET_PASSWORD")
 ACCESS_TOKEN_STORE_PATH = os.path.join(os.path.dirname(__file__), ".superset_token")
-PROXY_INTROSPECT_URL = os.getenv("PROXY_INTROSPECT_URL", "http://superset-mcp-proxy:80/.idp/introspect")
+PROXY_BASE_URL = os.getenv("PROXY_BASE_URL", "http://superset-mcp-proxy:80")
+PROXY_INTROSPECT_URL = f"{PROXY_BASE_URL}/.idp/introspect"
+PROXY_REGISTER_URL = f"{PROXY_BASE_URL}/.idp/register"
 
 # Initialize FastAPI app for handling additional web endpoints if needed
 app = FastAPI(title="Superset MCP Server")
@@ -242,6 +244,38 @@ class SseProxyFixMiddleware:
 
 
 _token_email_cache: Dict[str, Optional[str]] = {}
+_introspect_creds: Optional[tuple] = None
+
+
+async def _ensure_introspect_client() -> Optional[tuple]:
+    """Register an OAuth client with the proxy for token introspection."""
+    global _introspect_creds
+    if _introspect_creds is not None:
+        return _introspect_creds
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.post(
+                PROXY_REGISTER_URL,
+                json={
+                    "client_name": "superset-mcp-introspect",
+                    "grant_types": [],
+                    "response_types": [],
+                    "token_endpoint_auth_method": "client_secret_basic",
+                    "redirect_uris": ["http://localhost/noop"],
+                },
+            )
+            if resp.status_code == 201:
+                data = resp.json()
+                _introspect_creds = (data["client_id"], data.get("client_secret", ""))
+                logger.info(f"[identity] registered introspection client: {data['client_id']}")
+                return _introspect_creds
+            else:
+                logger.warning(f"[identity] client registration returned {resp.status_code}: {resp.text[:200]}")
+    except Exception as e:
+        logger.warning(f"[identity] client registration failed: {e}")
+
+    return None
 
 
 async def _resolve_email_from_token(proxy_token: str) -> Optional[str]:
@@ -250,12 +284,17 @@ async def _resolve_email_from_token(proxy_token: str) -> Optional[str]:
     if cached is not None:
         return cached if cached else None
 
+    creds = await _ensure_introspect_client()
+    if not creds:
+        return None
+
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.post(
                 PROXY_INTROSPECT_URL,
                 data={"token": proxy_token},
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
+                auth=creds,
             )
             if resp.status_code == 200:
                 data = resp.json()
