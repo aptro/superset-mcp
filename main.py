@@ -64,6 +64,7 @@ SUPERSET_BASE_URL = os.getenv("SUPERSET_BASE_URL", "http://localhost:8088")
 SUPERSET_USERNAME = os.getenv("SUPERSET_USERNAME")
 SUPERSET_PASSWORD = os.getenv("SUPERSET_PASSWORD")
 ACCESS_TOKEN_STORE_PATH = os.path.join(os.path.dirname(__file__), ".superset_token")
+PROXY_INTROSPECT_URL = os.getenv("PROXY_INTROSPECT_URL", "http://superset-mcp-proxy:80/.idp/introspect")
 
 # Initialize FastAPI app for handling additional web endpoints if needed
 app = FastAPI(title="Superset MCP Server")
@@ -240,27 +241,67 @@ class SseProxyFixMiddleware:
         await self.app(scope, receive, send)
 
 
+_token_email_cache: Dict[str, Optional[str]] = {}
+
+
+async def _resolve_email_from_token(proxy_token: str) -> Optional[str]:
+    """Call the proxy's introspection endpoint to resolve the user's email."""
+    cached = _token_email_cache.get(proxy_token)
+    if cached is not None:
+        return cached if cached else None
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.post(
+                PROXY_INTROSPECT_URL,
+                data={"token": proxy_token},
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                sub = data.get("sub", "") or data.get("username", "")
+                logger.info(f"[identity] introspection: active={data.get('active')} sub={sub}")
+                if sub and "@" in sub:
+                    _token_email_cache[proxy_token] = sub
+                    return sub
+            else:
+                logger.warning(f"[identity] introspection returned {resp.status_code}: {resp.text[:200]}")
+    except Exception as e:
+        logger.warning(f"[identity] introspection failed: {e}")
+
+    _token_email_cache[proxy_token] = ""
+    return None
+
+
 class UserIdentityMiddleware:
-    """ASGI middleware that extracts X-Forwarded-Email and sets a contextvar."""
+    """ASGI middleware that resolves the authenticated user's email.
+
+    Tries X-Forwarded-Email first (direct proxy header), then falls
+    back to introspecting the proxy-forwarded bearer token.
+    """
 
     def __init__(self, app: ASGIApp):
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] == "http":
-            raw_headers = scope.get("headers", [])
-            headers = dict(raw_headers)
+            headers = dict(scope.get("headers", []))
+
             email_bytes = headers.get(b"x-forwarded-email", b"")
             email = email_bytes.decode() if email_bytes else None
+
+            if not email:
+                proxy_token = headers.get(b"x-proxy-token", b"").decode()
+                if proxy_token:
+                    email = await _resolve_email_from_token(proxy_token)
+
             method = scope.get("method", "?")
             path = scope.get("path", "?")
-            header_names = [k.decode() for k, v in raw_headers]
-            claim_keys = headers.get(b"x-proxy-claim-keys", b"").decode()
-            proxy_sub = headers.get(b"x-proxy-subject", b"").decode()
             if email:
-                logger.info(f"[identity] {method} {path} X-Forwarded-Email: {email}")
+                logger.info(f"[identity] {method} {path} user={email}")
             else:
-                logger.info(f"[identity] {method} {path} no X-Forwarded-Email (claim-keys={claim_keys} sub={proxy_sub})")
+                logger.info(f"[identity] {method} {path} anonymous")
+
             token = _current_user_email.set(email)
             try:
                 await self.app(scope, receive, send)
