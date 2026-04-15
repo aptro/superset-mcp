@@ -214,6 +214,24 @@ async def get_impersonated_token(
     return None
 
 
+class RootToSseMiddleware:
+    """Rewrite GET / to GET /sse so MCP clients that connect to the root URL
+    reach the SSE endpoint (mcp.sse_app() serves at /sse, not /)."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if (
+            scope["type"] == "http"
+            and scope.get("method") == "GET"
+            and scope.get("path") == "/"
+        ):
+            scope = dict(scope)
+            scope["path"] = "/sse"
+        await self.app(scope, receive, send)
+
+
 class UserIdentityMiddleware:
     """ASGI middleware that extracts X-Forwarded-Email and sets a contextvar."""
 
@@ -1986,7 +2004,7 @@ def run():
         mcp.run()
     else:
         sse_app = mcp.sse_app()
-        wrapped = UserIdentityMiddleware(sse_app)
+        wrapped = UserIdentityMiddleware(RootToSseMiddleware(sse_app))
         uvicorn.run(wrapped, host=args.host, port=args.port)
 
 
