@@ -299,7 +299,7 @@ async def _resolve_email_from_token(proxy_token: str) -> Optional[str]:
             if resp.status_code == 200:
                 data = resp.json()
                 sub = data.get("sub", "") or data.get("username", "")
-                logger.info(f"[identity] introspection: active={data.get('active')} sub={sub}")
+                logger.info(f"[identity] introspection response: {json.dumps(data)}")
                 if sub and "@" in sub:
                     _token_email_cache[proxy_token] = sub
                     return sub
