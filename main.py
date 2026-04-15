@@ -9,10 +9,13 @@ from typing import (
     Awaitable,
     Union,
 )
+import argparse
+import contextvars
 import os
+import time
 import httpx
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 import inspect
 from threading import Thread
@@ -21,6 +24,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from mcp.server.fastmcp import FastMCP, Context
+from starlette.types import ASGIApp, Receive, Scope, Send
 from dotenv import load_dotenv
 import json
 import logging
@@ -64,6 +68,19 @@ ACCESS_TOKEN_STORE_PATH = os.path.join(os.path.dirname(__file__), ".superset_tok
 # Initialize FastAPI app for handling additional web endpoints if needed
 app = FastAPI(title="Superset MCP Server")
 
+# Per-user identity: set by ASGI middleware from X-Forwarded-Email header (SSE mode)
+_current_user_email: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "current_user_email", default=None
+)
+
+_USER_TOKEN_TTL = 3600  # 1 hour
+
+
+@dataclass
+class CachedToken:
+    access_token: str
+    expires_at: float
+
 
 @dataclass
 class SupersetContext:
@@ -74,6 +91,7 @@ class SupersetContext:
     access_token: Optional[str] = None
     csrf_token: Optional[str] = None
     app: FastAPI = None
+    user_token_cache: Dict[str, CachedToken] = field(default_factory=dict)
 
 
 def load_stored_token() -> Optional[str]:
@@ -129,12 +147,91 @@ async def superset_lifespan(server: FastMCP) -> AsyncIterator[SupersetContext]:
             ctx.access_token = None
             client.headers.pop("Authorization", None)
 
+    # Auto-authenticate with env var credentials if no valid token yet
+    if not ctx.access_token and SUPERSET_USERNAME and SUPERSET_PASSWORD:
+        try:
+            response = await client.post(
+                "/api/v1/security/login",
+                json={
+                    "username": SUPERSET_USERNAME,
+                    "password": SUPERSET_PASSWORD,
+                    "provider": "db",
+                    "refresh": True,
+                },
+            )
+            if response.status_code == 200:
+                token = response.json().get("access_token")
+                if token:
+                    ctx.access_token = token
+                    client.headers.update({"Authorization": f"Bearer {token}"})
+                    save_access_token(token)
+                    logger.info("Auto-authenticated with environment credentials")
+        except Exception as e:
+            logger.warning(f"Auto-authentication failed: {e}")
+
     try:
         yield ctx
     finally:
         # Cleanup on shutdown
         logger.info("Shutting down Superset context...")
         await client.aclose()
+
+
+async def get_impersonated_token(
+    superset_ctx: SupersetContext, email: str
+) -> Optional[str]:
+    """Get a per-user JWT via the impersonate endpoint, with caching."""
+    now = time.time()
+    cached = superset_ctx.user_token_cache.get(email)
+    if cached and cached.expires_at > now:
+        return cached.access_token
+
+    client = superset_ctx.client
+    headers = {"Referer": superset_ctx.base_url}
+    if superset_ctx.csrf_token:
+        headers["X-CSRFToken"] = superset_ctx.csrf_token
+
+    try:
+        response = await client.post(
+            "/api/v1/security/impersonate",
+            json={"email": email},
+            headers=headers,
+        )
+        if response.status_code == 200:
+            token = response.json().get("access_token")
+            if token:
+                superset_ctx.user_token_cache[email] = CachedToken(
+                    access_token=token, expires_at=now + _USER_TOKEN_TTL
+                )
+                logger.info(f"Obtained impersonated token for {email}")
+                return token
+        logger.warning(
+            f"Impersonation failed for {email}: {response.status_code} - {response.text}"
+        )
+    except Exception as e:
+        logger.warning(f"Impersonation error for {email}: {e}")
+
+    return None
+
+
+class UserIdentityMiddleware:
+    """ASGI middleware that extracts X-Forwarded-Email and sets a contextvar."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] == "http":
+            headers = dict(scope.get("headers", []))
+            email_bytes = headers.get(b"x-forwarded-email", b"")
+            email = email_bytes.decode() if email_bytes else None
+            token = _current_user_email.set(email)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                _current_user_email.reset(token)
+        else:
+            await self.app(scope, receive, send)
 
 
 # Initialize FastMCP server with lifespan and dependencies
@@ -294,19 +391,26 @@ async def make_api_request(
     if method.lower() != "get" and not superset_ctx.csrf_token:
         await get_csrf_token(ctx)
 
+    # Resolve per-user token if proxied with X-Forwarded-Email
+    user_email = _current_user_email.get()
+    user_token: Optional[str] = None
+    if user_email:
+        user_token = await get_impersonated_token(superset_ctx, user_email)
+
     async def make_request() -> httpx.Response:
         headers = {}
 
+        if user_token:
+            headers["Authorization"] = f"Bearer {user_token}"
+
         # Add CSRF token and Referer for non-GET requests
-        # Referer header is required by Superset's CSRF protection
         if method.lower() != "get":
             if superset_ctx.csrf_token:
                 headers["X-CSRFToken"] = superset_ctx.csrf_token
-            # Add Referer header - required for Superset CSRF protection
             headers["Referer"] = superset_ctx.base_url
 
         if method.lower() == "get":
-            return await client.get(endpoint, params=params)
+            return await client.get(endpoint, params=params, headers=headers)
         elif method.lower() == "post":
             return await client.post(
                 endpoint, json=data, params=params, headers=headers
@@ -1320,7 +1424,16 @@ async def superset_sqllab_export_query_results(
     superset_ctx: SupersetContext = ctx.request_context.lifespan_context
 
     try:
-        response = await superset_ctx.client.get(f"/api/v1/sqllab/export/{client_id}")
+        headers = {}
+        user_email = _current_user_email.get()
+        if user_email:
+            user_token = await get_impersonated_token(superset_ctx, user_email)
+            if user_token:
+                headers["Authorization"] = f"Bearer {user_token}"
+
+        response = await superset_ctx.client.get(
+            f"/api/v1/sqllab/export/{client_id}", headers=headers
+        )
 
         if response.status_code != 200:
             return {
@@ -1849,8 +1962,32 @@ async def superset_advanced_data_type_list(ctx: Context) -> Dict[str, Any]:
 
 def run():
     """Entry point for the superset-mcp console script."""
-    logger.info("Starting Superset MCP server...")
-    mcp.run()
+    parser = argparse.ArgumentParser(description="Superset MCP Server")
+    parser.add_argument(
+        "--transport",
+        default="stdio",
+        choices=["stdio", "sse"],
+        help="MCP transport mode (default: stdio)",
+    )
+    parser.add_argument(
+        "--host", default="0.0.0.0", help="Host to bind SSE server (default: 0.0.0.0)"
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Port for SSE server (default: 8000)",
+    )
+    args = parser.parse_args()
+
+    logger.info(f"Starting Superset MCP server (transport={args.transport})...")
+
+    if args.transport == "stdio":
+        mcp.run()
+    else:
+        sse_app = mcp.sse_app()
+        wrapped = UserIdentityMiddleware(sse_app)
+        uvicorn.run(wrapped, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
