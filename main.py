@@ -339,7 +339,8 @@ class UserIdentityMiddleware:
             if email:
                 logger.info(f"[identity] {method} {path} user={email}")
             else:
-                logger.info(f"[identity] {method} {path} anonymous")
+                header_names = sorted([k.decode() for k in headers.keys()])
+                logger.info(f"[identity] {method} {path} anonymous headers={header_names}")
 
             token = _current_user_email.set(email)
             try:
