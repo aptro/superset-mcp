@@ -68,6 +68,22 @@ PROXY_BASE_URL = os.getenv("PROXY_BASE_URL", "http://superset-mcp-proxy:80")
 PROXY_INTROSPECT_URL = f"{PROXY_BASE_URL}/.idp/introspect"
 PROXY_REGISTER_URL = f"{PROXY_BASE_URL}/.idp/register"
 
+# Public Superset URL used in error messages so users know where to go
+# to create their account on first login.
+SUPERSET_PUBLIC_URL = os.getenv("SUPERSET_PUBLIC_URL", SUPERSET_BASE_URL)
+
+
+class NoSupersetAccountError(Exception):
+    """Raised when the proxy-authenticated user has no matching Superset account.
+
+    Users must sign into Superset's web UI at least once to auto-register
+    via Google OAuth before the MCP can impersonate them.
+    """
+
+    def __init__(self, email: str):
+        self.email = email
+        super().__init__(email)
+
 # Initialize FastAPI app for handling additional web endpoints if needed
 app = FastAPI(title="Superset MCP Server")
 
@@ -208,9 +224,14 @@ async def get_impersonated_token(
                 )
                 logger.info(f"Obtained impersonated token for {email}")
                 return token
+        if response.status_code == 404:
+            logger.info(f"No Superset account exists for {email}")
+            raise NoSupersetAccountError(email)
         logger.warning(
             f"Impersonation failed for {email}: {response.status_code} - {response.text}"
         )
+    except NoSupersetAccountError:
+        raise
     except Exception as e:
         logger.warning(f"Impersonation error for {email}: {e}")
 
@@ -512,7 +533,16 @@ async def make_api_request(
     user_email = _current_user_email.get()
     user_token: Optional[str] = None
     if user_email:
-        user_token = await get_impersonated_token(superset_ctx, user_email)
+        try:
+            user_token = await get_impersonated_token(superset_ctx, user_email)
+        except NoSupersetAccountError:
+            return {
+                "error": (
+                    f"No Superset account exists for {user_email}. Please sign into "
+                    f"Superset at {SUPERSET_PUBLIC_URL} with your Google account to "
+                    "auto-create your account, then retry this tool call."
+                )
+            }
 
     async def make_request() -> httpx.Response:
         headers = {}
@@ -1544,7 +1574,16 @@ async def superset_sqllab_export_query_results(
         headers = {}
         user_email = _current_user_email.get()
         if user_email:
-            user_token = await get_impersonated_token(superset_ctx, user_email)
+            try:
+                user_token = await get_impersonated_token(superset_ctx, user_email)
+            except NoSupersetAccountError:
+                return {
+                    "error": (
+                        f"No Superset account exists for {user_email}. Please sign into "
+                        f"Superset at {SUPERSET_PUBLIC_URL} with your Google account to "
+                        "auto-create your account, then retry this tool call."
+                    )
+                }
             if user_token:
                 headers["Authorization"] = f"Bearer {user_token}"
 
