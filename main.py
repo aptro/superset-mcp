@@ -1421,6 +1421,90 @@ async def superset_dataset_create(
     return await make_api_request(ctx, "post", "/api/v1/dataset/", data=payload)
 
 
+@mcp.tool()
+@requires_auth
+@handle_api_errors
+async def superset_dataset_update(
+    ctx: Context,
+    dataset_id: int,
+    data: Dict[str, Any],
+    override_columns: bool = False,
+) -> Dict[str, Any]:
+    """
+    Update an existing dataset
+
+    Makes a request to the /api/v1/dataset/{id} PUT endpoint to update
+    dataset properties, columns, and metrics.
+
+    Args:
+        dataset_id: ID of the dataset to update
+        data: Data to update. Can include table_name, sql, description, schema,
+              database_id, owners, columns (list of column dicts with column_name required),
+              metrics (list of metric dicts with expression and metric_name required),
+              cache_timeout, main_dttm_col, filter_select_enabled, normalize_columns,
+              template_params, extra, and fetch_values_predicate
+        override_columns: If True, replaces the column list entirely instead of merging
+
+    Returns:
+        A dictionary with the updated dataset information
+    """
+    params = {"override_columns": "true"} if override_columns else None
+    return await make_api_request(
+        ctx, "put", f"/api/v1/dataset/{dataset_id}", data=data, params=params
+    )
+
+
+@mcp.tool()
+@requires_auth
+@handle_api_errors
+async def superset_dataset_refresh(
+    ctx: Context,
+    dataset_id: int,
+) -> Dict[str, Any]:
+    """
+    Refresh and sync a dataset's columns from the underlying database
+
+    Makes a request to the /api/v1/dataset/{id}/refresh PUT endpoint to
+    re-introspect the physical table and update Superset's column metadata
+    to match the current database schema.
+
+    Args:
+        dataset_id: ID of the dataset to refresh
+
+    Returns:
+        A dictionary with a confirmation message
+    """
+    return await make_api_request(
+        ctx, "put", f"/api/v1/dataset/{dataset_id}/refresh"
+    )
+
+
+@mcp.tool()
+@requires_auth
+@handle_api_errors
+async def superset_dataset_delete(ctx: Context, dataset_id: int) -> Dict[str, Any]:
+    """
+    Delete a dataset
+
+    Makes a request to the /api/v1/dataset/{id} DELETE endpoint to remove a dataset.
+    This operation is permanent and cannot be undone.
+
+    Args:
+        dataset_id: ID of the dataset to delete
+
+    Returns:
+        A dictionary with deletion confirmation message
+    """
+    response = await make_api_request(
+        ctx, "delete", f"/api/v1/dataset/{dataset_id}"
+    )
+
+    if not response.get("error"):
+        return {"message": f"Dataset {dataset_id} deleted successfully"}
+
+    return response
+
+
 # ===== SQL Lab Tools =====
 
 
