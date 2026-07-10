@@ -59,6 +59,7 @@ load_dotenv()
 SUPERSET_BASE_URL = os.getenv("SUPERSET_BASE_URL", "http://localhost:8088")
 SUPERSET_USERNAME = os.getenv("SUPERSET_USERNAME")
 SUPERSET_PASSWORD = os.getenv("SUPERSET_PASSWORD")
+SUPERSET_PROVIDER = os.getenv("SUPERSET_PROVIDER")
 ACCESS_TOKEN_STORE_PATH = os.path.join(os.path.dirname(__file__), ".superset_token")
 
 # Initialize FastAPI app for handling additional web endpoints if needed
@@ -297,9 +298,13 @@ async def make_api_request(
     async def make_request() -> httpx.Response:
         headers = {}
 
-        # Add CSRF token for non-GET requests
-        if method.lower() != "get" and superset_ctx.csrf_token:
-            headers["X-CSRFToken"] = superset_ctx.csrf_token
+        # Add CSRF token and Referer for non-GET requests
+        # Referer header is required by Superset's CSRF protection
+        if method.lower() != "get":
+            if superset_ctx.csrf_token:
+                headers["X-CSRFToken"] = superset_ctx.csrf_token
+            # Add Referer header - required for Superset CSRF protection
+            headers["Referer"] = superset_ctx.base_url
 
         if method.lower() == "get":
             return await client.get(endpoint, params=params)
@@ -384,7 +389,10 @@ async def superset_auth_refresh_token(ctx: Context) -> Dict[str, Any]:
 
     try:
         # Use the refresh endpoint to get a new token
-        response = await superset_ctx.client.post("/api/v1/security/refresh")
+        response = await superset_ctx.client.post(
+            "/api/v1/security/refresh",
+            headers={"Referer": superset_ctx.base_url}
+        )
 
         if response.status_code != 200:
             return {
@@ -416,6 +424,7 @@ async def superset_auth_authenticate_user(
     ctx: Context,
     username: Optional[str] = None,
     password: Optional[str] = None,
+    provider: Optional[str] = None,
     refresh: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -428,6 +437,7 @@ async def superset_auth_authenticate_user(
     Args:
         username: Superset username (falls back to environment variable if not provided)
         password: Superset password (falls back to environment variable if not provided)
+        provider: Superset provider (falls back to environment variable if not provided)
         refresh: Whether to refresh the token if invalid (defaults to True)
 
     Returns:
@@ -455,10 +465,14 @@ async def superset_auth_authenticate_user(
     # Use provided credentials or fall back to env vars
     username = username or SUPERSET_USERNAME
     password = password or SUPERSET_PASSWORD
+    provider = provider or SUPERSET_PROVIDER
+
+    if provider == "":
+        provider = "db"
 
     if not username or not password:
         return {
-            "error": "Username and password must be provided either as arguments or set in environment variables"
+            "error": "Username, password must be provided either as arguments or set in environment variables"
         }
 
     try:
@@ -468,9 +482,10 @@ async def superset_auth_authenticate_user(
             json={
                 "username": username,
                 "password": password,
-                "provider": "db",
+                "provider": provider,
                 "refresh": refresh,
             },
+            headers={"Referer": superset_ctx.base_url},
         )
 
         if response.status_code != 200:
@@ -836,7 +851,7 @@ async def superset_database_create(
 @requires_auth
 @handle_api_errors
 async def superset_database_get_tables(
-    ctx: Context, database_id: int
+    ctx: Context, database_id: int, schema_name: Optional[str] = "public"
 ) -> Dict[str, Any]:
     """
     Get a list of tables for a given database
@@ -850,7 +865,13 @@ async def superset_database_get_tables(
     Returns:
         A dictionary with list of tables including schema and table name information
     """
-    return await make_api_request(ctx, "get", f"/api/v1/database/{database_id}/tables/")
+    payload = {
+      "schema_name": schema_name
+    }
+    params = {
+      "q": json.dumps(payload, indent=2)
+    }
+    return await make_api_request(ctx, "get", f"/api/v1/database/{database_id}/tables/", params=params)
 
 
 @mcp.tool()
@@ -1160,6 +1181,54 @@ async def superset_dataset_create(
         payload["owners"] = owners
 
     return await make_api_request(ctx, "post", "/api/v1/dataset/", data=payload)
+
+
+@mcp.tool()
+@requires_auth
+@handle_api_errors
+async def superset_dataset_update(
+    ctx: Context, dataset_id: int, data: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    Update an existing dataset
+
+    Makes a request to the /api/v1/dataset/{id} PUT endpoint to update
+    dataset properties (e.g. table_name, description, owners, columns, metrics).
+
+    Args:
+        dataset_id: ID of the dataset to update
+        data: Data to update, can include table_name, description, owners, columns, metrics, etc.
+
+    Returns:
+        A dictionary with the updated dataset information
+    """
+    return await make_api_request(
+        ctx, "put", f"/api/v1/dataset/{dataset_id}", data=data
+    )
+
+
+@mcp.tool()
+@requires_auth
+@handle_api_errors
+async def superset_dataset_delete(ctx: Context, dataset_id: int) -> Dict[str, Any]:
+    """
+    Delete a dataset
+
+    Makes a request to the /api/v1/dataset/{id} DELETE endpoint to remove a dataset.
+    This operation is permanent and cannot be undone.
+
+    Args:
+        dataset_id: ID of the dataset to delete
+
+    Returns:
+        A dictionary with deletion confirmation message
+    """
+    response = await make_api_request(ctx, "delete", f"/api/v1/dataset/{dataset_id}")
+
+    if not response.get("error"):
+        return {"message": f"Dataset {dataset_id} deleted successfully"}
+
+    return response
 
 
 # ===== SQL Lab Tools =====
@@ -1839,6 +1908,63 @@ async def superset_advanced_data_type_list(ctx: Context) -> Dict[str, Any]:
     return await make_api_request(ctx, "get", "/api/v1/advanced_data_type/types")
 
 
-if __name__ == "__main__":
+@mcp.tool()
+@requires_auth
+@handle_api_errors
+async def superset_dataset_create_from_sql(
+    ctx: Context,
+    table_name: str,
+    database_id: int,
+    sql: str,
+    schema: str = None,
+    normalize_columns: bool = False,
+    always_filter_main_dttm: bool = False,
+    owners: List[int] = None,
+) -> Dict[str, Any]:
+    """
+    Create a new virtual dataset in Superset based on SQL query
+
+    Makes a request to the /api/v1/dataset/ POST endpoint to create a new virtual dataset
+    from a SQL query rather than an existing table.
+
+    Args:
+        table_name: Display name for the virtual dataset
+        database_id: ID of the database to query
+        sql: SQL query that defines the dataset
+        schema: Optional database schema (for table name qualification)
+        normalize_columns: Whether to normalize columns (default: False)
+        always_filter_main_dttm: Whether to always filter on the main datetime column (default: False)
+        owners: Optional list of user IDs who should own this dataset
+
+    Returns:
+        A dictionary with the created dataset information including its ID
+    """
+    payload = {
+        "table_name": table_name,
+        "database": database_id,
+        "sql": sql,
+        "normalize_columns": normalize_columns,
+        "always_filter_main_dttm": always_filter_main_dttm,
+    }
+
+    if schema:
+        payload["schema"] = schema
+
+    if owners:
+        payload["owners"] = owners
+
+    return await make_api_request(ctx, "post", "/api/v1/dataset/", data=payload)
+
+
+def main():
+    """Main entry point for the superset-mcp CLI."""
     logger.info("Starting Superset MCP server...")
     mcp.run()
+
+
+if __name__ == "__main__":
+    main()
+
+
+if __name__ == "__main__":
+    main()
