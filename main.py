@@ -10,6 +10,7 @@ from typing import (
     Union,
 )
 import os
+import re
 import httpx
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -59,7 +60,12 @@ load_dotenv()
 SUPERSET_BASE_URL = os.getenv("SUPERSET_BASE_URL", "http://localhost:8088")
 SUPERSET_USERNAME = os.getenv("SUPERSET_USERNAME")
 SUPERSET_PASSWORD = os.getenv("SUPERSET_PASSWORD")
+SUPERSET_PROVIDER = os.getenv("SUPERSET_PROVIDER")
 ACCESS_TOKEN_STORE_PATH = os.path.join(os.path.dirname(__file__), ".superset_token")
+# "jwt" (default) preserves existing behavior exactly. "cookie" opts into a
+# browser-style session-cookie login instead - see superset_auth_authenticate_user
+# for why this exists.
+SUPERSET_AUTH_METHOD = os.getenv("SUPERSET_AUTH_METHOD", "jwt").lower()
 
 # Initialize FastAPI app for handling additional web endpoints if needed
 app = FastAPI(title="Superset MCP Server")
@@ -71,6 +77,9 @@ class SupersetContext:
 
     client: httpx.AsyncClient
     base_url: str
+    # JWT auth (default): the actual bearer token. Session-cookie auth: just a
+    # truthy sentinel meaning "the client's cookie jar holds a valid Superset
+    # session" - see superset_auth_authenticate_user.
     access_token: Optional[str] = None
     csrf_token: Optional[str] = None
     app: FastAPI = None
@@ -101,33 +110,43 @@ async def superset_lifespan(server: FastMCP) -> AsyncIterator[SupersetContext]:
     """Manage application lifecycle for Superset integration"""
     logger.info("Initializing Superset context...")
 
-    # Create HTTP client
-    client = httpx.AsyncClient(base_url=SUPERSET_BASE_URL, timeout=30.0)
+    # Create HTTP client. follow_redirects is only needed for session-cookie
+    # auth (the login form POST redirects on success, and httpx.AsyncClient
+    # persists cookies across requests on its own) - kept off for the
+    # default JWT path to preserve existing behavior exactly.
+    client = httpx.AsyncClient(
+        base_url=SUPERSET_BASE_URL,
+        timeout=30.0,
+        follow_redirects=(SUPERSET_AUTH_METHOD == "cookie"),
+    )
 
     # Create context
     ctx = SupersetContext(client=client, base_url=SUPERSET_BASE_URL, app=app)
 
-    # Try to load existing token
-    stored_token = load_stored_token()
-    if stored_token:
-        ctx.access_token = stored_token
-        # Set the token in the client headers
-        client.headers.update({"Authorization": f"Bearer {stored_token}"})
-        logger.info("Using stored access token")
+    # Stored-token persistence only applies to JWT auth. Session-cookie auth
+    # keeps its session in-memory only (see superset_auth_authenticate_user).
+    if SUPERSET_AUTH_METHOD == "jwt":
+        # Try to load existing token
+        stored_token = load_stored_token()
+        if stored_token:
+            ctx.access_token = stored_token
+            # Set the token in the client headers
+            client.headers.update({"Authorization": f"Bearer {stored_token}"})
+            logger.info("Using stored access token")
 
-        # Verify token validity
-        try:
-            response = await client.get("/api/v1/me/")
-            if response.status_code != 200:
-                logger.info(
-                    f"Stored token is invalid (status {response.status_code}). Will need to re-authenticate."
-                )
+            # Verify token validity
+            try:
+                response = await client.get("/api/v1/me/")
+                if response.status_code != 200:
+                    logger.info(
+                        f"Stored token is invalid (status {response.status_code}). Will need to re-authenticate."
+                    )
+                    ctx.access_token = None
+                    client.headers.pop("Authorization", None)
+            except Exception as e:
+                logger.info(f"Error verifying stored token: {e}")
                 ctx.access_token = None
                 client.headers.pop("Authorization", None)
-        except Exception as e:
-            logger.info(f"Error verifying stored token: {e}")
-            ctx.access_token = None
-            client.headers.pop("Authorization", None)
 
     try:
         yield ctx
@@ -297,9 +316,13 @@ async def make_api_request(
     async def make_request() -> httpx.Response:
         headers = {}
 
-        # Add CSRF token for non-GET requests
-        if method.lower() != "get" and superset_ctx.csrf_token:
-            headers["X-CSRFToken"] = superset_ctx.csrf_token
+        # Add CSRF token and Referer for non-GET requests
+        # Referer header is required by Superset's CSRF protection
+        if method.lower() != "get":
+            if superset_ctx.csrf_token:
+                headers["X-CSRFToken"] = superset_ctx.csrf_token
+            # Add Referer header - required for Superset CSRF protection
+            headers["Referer"] = superset_ctx.base_url
 
         if method.lower() == "get":
             return await client.get(endpoint, params=params)
@@ -336,9 +359,15 @@ async def make_api_request(
 @handle_api_errors
 async def superset_auth_check_token_validity(ctx: Context) -> Dict[str, Any]:
     """
-    Check if the current access token is still valid
+    Check if the current authentication (JWT token or session cookie) is still valid
 
-    Makes a request to the /api/v1/me/ endpoint to test if the current token is valid.
+    JWT auth (default): makes a request to the /api/v1/me/ endpoint to test
+    if the current token is valid.
+
+    Session-cookie auth: probes /api/v1/dashboard/ instead - on some
+    Superset deployments /api/v1/me/ 401s regardless of how the request is
+    authenticated, making it an unreliable validity probe for this path.
+
     Use this to verify authentication status before making other API calls.
 
     Returns:
@@ -350,8 +379,13 @@ async def superset_auth_check_token_validity(ctx: Context) -> Dict[str, Any]:
         return {"valid": False, "error": "No access token available"}
 
     try:
-        # Make a simple API call to test if token is valid (get user info)
-        response = await superset_ctx.client.get("/api/v1/me/")
+        if SUPERSET_AUTH_METHOD == "jwt":
+            # Make a simple API call to test if token is valid (get user info)
+            response = await superset_ctx.client.get("/api/v1/me/")
+        else:
+            response = await superset_ctx.client.get(
+                "/api/v1/dashboard/", params={"q": "(page_size:1)"}
+            )
 
         if response.status_code == 200:
             return {"valid": True}
@@ -369,10 +403,15 @@ async def superset_auth_check_token_validity(ctx: Context) -> Dict[str, Any]:
 @handle_api_errors
 async def superset_auth_refresh_token(ctx: Context) -> Dict[str, Any]:
     """
-    Refresh the access token using the refresh endpoint
+    Refresh the current authentication
 
-    Makes a request to the /api/v1/security/refresh endpoint to get a new access token
-    without requiring re-authentication with username/password.
+    JWT auth (default): makes a request to the /api/v1/security/refresh
+    endpoint to get a new access token without requiring re-authentication
+    with username/password.
+
+    Session-cookie auth: there is no equivalent refresh endpoint, so
+    "refreshing" here means re-running the login flow with the configured
+    credentials to obtain a fresh session cookie.
 
     Returns:
         A dictionary with the new access token or error information
@@ -382,9 +421,16 @@ async def superset_auth_refresh_token(ctx: Context) -> Dict[str, Any]:
     if not superset_ctx.access_token:
         return {"error": "No access token to refresh. Please authenticate first."}
 
+    if SUPERSET_AUTH_METHOD != "jwt":
+        superset_ctx.access_token = None
+        return await superset_auth_authenticate_user(ctx)
+
     try:
         # Use the refresh endpoint to get a new token
-        response = await superset_ctx.client.post("/api/v1/security/refresh")
+        response = await superset_ctx.client.post(
+            "/api/v1/security/refresh",
+            headers={"Referer": superset_ctx.base_url}
+        )
 
         if response.status_code != 200:
             return {
@@ -416,24 +462,46 @@ async def superset_auth_authenticate_user(
     ctx: Context,
     username: Optional[str] = None,
     password: Optional[str] = None,
+    provider: Optional[str] = None,
     refresh: bool = True,
 ) -> Dict[str, Any]:
     """
-    Authenticate with Superset and get access token
+    Authenticate with Superset and get access token (JWT), or log in via a
+    browser-style session cookie when SUPERSET_AUTH_METHOD=cookie
 
-    Makes a request to the /api/v1/security/login endpoint to authenticate and obtain an access token.
-    If there's an existing token, will first try to check its validity.
-    If invalid, will attempt to refresh token before falling back to re-authentication.
+    JWT auth (default, SUPERSET_AUTH_METHOD=jwt): makes a request to the
+    /api/v1/security/login endpoint to authenticate and obtain an access
+    token. If there's an existing token, will first try to check its
+    validity. If invalid, will attempt to refresh token before falling back
+    to re-authentication.
+
+    Session-cookie auth (opt-in, SUPERSET_AUTH_METHOD=cookie): logs in
+    through the same form-based flow (/login/) a browser uses, instead of
+    the JSON /api/v1/security/login endpoint. This is a workaround for an
+    upstream Superset bug (apache/superset#39834, open as of 2026-07): when
+    authenticated via JWT bearer token, FAB's before_request hook resets
+    g.user to an anonymous proxy before role-based permission checks run.
+    This silently hides any dashboard/dataset gated by a role-specific
+    datasource_access permission from REST API responses, even though the
+    same account sees them fine in a browser session. Logging in via the
+    standard form flow goes through Flask-Login's normal session path
+    instead, which isn't affected. `provider` and the stored-token file are
+    JWT-only and are ignored in this mode; the session is kept in-memory
+    only, in the client's cookie jar.
 
     Args:
         username: Superset username (falls back to environment variable if not provided)
         password: Superset password (falls back to environment variable if not provided)
-        refresh: Whether to refresh the token if invalid (defaults to True)
+        provider: Superset provider - JWT auth only, ignored for session-cookie auth (falls back to environment variable if not provided)
+        refresh: Whether to refresh the token if invalid (JWT auth only; unused for session-cookie auth, kept for backward compatibility with existing callers)
 
     Returns:
-        A dictionary with authentication status and access token or error information
+        A dictionary with authentication status and access token (JWT auth) or session status (session-cookie auth)
     """
     superset_ctx: SupersetContext = ctx.request_context.lifespan_context
+
+    if SUPERSET_AUTH_METHOD != "jwt":
+        return await _authenticate_via_session_cookie(ctx, username, password)
 
     # If we already have a token, check if it's valid
     if superset_ctx.access_token:
@@ -455,10 +523,14 @@ async def superset_auth_authenticate_user(
     # Use provided credentials or fall back to env vars
     username = username or SUPERSET_USERNAME
     password = password or SUPERSET_PASSWORD
+    provider = provider or SUPERSET_PROVIDER
+
+    if provider == "":
+        provider = "db"
 
     if not username or not password:
         return {
-            "error": "Username and password must be provided either as arguments or set in environment variables"
+            "error": "Username, password must be provided either as arguments or set in environment variables"
         }
 
     try:
@@ -468,9 +540,10 @@ async def superset_auth_authenticate_user(
             json={
                 "username": username,
                 "password": password,
-                "provider": "db",
+                "provider": provider,
                 "refresh": refresh,
             },
+            headers={"Referer": superset_ctx.base_url},
         )
 
         if response.status_code != 200:
@@ -496,6 +569,68 @@ async def superset_auth_authenticate_user(
             "message": "Successfully authenticated with Superset",
             "access_token": access_token,
         }
+
+    except Exception as e:
+        return {"error": f"Authentication error: {str(e)}"}
+
+
+async def _authenticate_via_session_cookie(
+    ctx: Context,
+    username: Optional[str],
+    password: Optional[str],
+) -> Dict[str, Any]:
+    """
+    Log in through Superset's browser-style /login/ form flow, persisting
+    the resulting session cookie in-memory in the client's cookie jar (no
+    file persistence, unlike the JWT path's stored-token file). See
+    superset_auth_authenticate_user for why this exists.
+    """
+    superset_ctx: SupersetContext = ctx.request_context.lifespan_context
+    client = superset_ctx.client
+
+    # If we already have a session, check if it's still valid
+    if superset_ctx.access_token:
+        validity = await superset_auth_check_token_validity(ctx)
+        if validity.get("valid"):
+            return {"message": "Already authenticated with a valid session"}
+
+    # Use provided credentials or fall back to env vars
+    username = username or SUPERSET_USERNAME
+    password = password or SUPERSET_PASSWORD
+
+    if not username or not password:
+        return {
+            "error": "Username and password must be provided either as arguments or set in environment variables"
+        }
+
+    try:
+        # Fetch the login page to obtain the form's CSRF token
+        login_page = await client.get("/login/")
+
+        match = re.search(r'name="csrf_token"[^>]*value="([^"]+)"', login_page.text)
+        if not match:
+            match = re.search(r'"csrf_token":\s*"([^"]+)"', login_page.text)
+        csrf_token = match.group(1) if match else None
+
+        form_data = {"username": username, "password": password}
+        if csrf_token:
+            form_data["csrf_token"] = csrf_token
+
+        response = await client.post("/login/", data=form_data)
+
+        # A successful login redirects away from /login/ (client follows
+        # redirects automatically); staying on /login/ means it was rejected.
+        if "/login/" in str(response.url):
+            return {
+                "error": f"Login failed - check username/password (final URL: {response.url})"
+            }
+
+        superset_ctx.access_token = "cookie-session"
+
+        # Get CSRF token for subsequent write requests
+        await get_csrf_token(ctx)
+
+        return {"message": "Successfully authenticated with Superset (session cookie)"}
 
     except Exception as e:
         return {"error": f"Authentication error: {str(e)}"}
@@ -836,7 +971,7 @@ async def superset_database_create(
 @requires_auth
 @handle_api_errors
 async def superset_database_get_tables(
-    ctx: Context, database_id: int
+    ctx: Context, database_id: int, schema_name: Optional[str] = "public"
 ) -> Dict[str, Any]:
     """
     Get a list of tables for a given database
@@ -850,7 +985,13 @@ async def superset_database_get_tables(
     Returns:
         A dictionary with list of tables including schema and table name information
     """
-    return await make_api_request(ctx, "get", f"/api/v1/database/{database_id}/tables/")
+    payload = {
+      "schema_name": schema_name
+    }
+    params = {
+      "q": json.dumps(payload, indent=2)
+    }
+    return await make_api_request(ctx, "get", f"/api/v1/database/{database_id}/tables/", params=params)
 
 
 @mcp.tool()
@@ -1839,6 +1980,63 @@ async def superset_advanced_data_type_list(ctx: Context) -> Dict[str, Any]:
     return await make_api_request(ctx, "get", "/api/v1/advanced_data_type/types")
 
 
-if __name__ == "__main__":
+@mcp.tool()
+@requires_auth
+@handle_api_errors
+async def superset_dataset_create_from_sql(
+    ctx: Context,
+    table_name: str,
+    database_id: int,
+    sql: str,
+    schema: str = None,
+    normalize_columns: bool = False,
+    always_filter_main_dttm: bool = False,
+    owners: List[int] = None,
+) -> Dict[str, Any]:
+    """
+    Create a new virtual dataset in Superset based on SQL query
+
+    Makes a request to the /api/v1/dataset/ POST endpoint to create a new virtual dataset
+    from a SQL query rather than an existing table.
+
+    Args:
+        table_name: Display name for the virtual dataset
+        database_id: ID of the database to query
+        sql: SQL query that defines the dataset
+        schema: Optional database schema (for table name qualification)
+        normalize_columns: Whether to normalize columns (default: False)
+        always_filter_main_dttm: Whether to always filter on the main datetime column (default: False)
+        owners: Optional list of user IDs who should own this dataset
+
+    Returns:
+        A dictionary with the created dataset information including its ID
+    """
+    payload = {
+        "table_name": table_name,
+        "database": database_id,
+        "sql": sql,
+        "normalize_columns": normalize_columns,
+        "always_filter_main_dttm": always_filter_main_dttm,
+    }
+
+    if schema:
+        payload["schema"] = schema
+
+    if owners:
+        payload["owners"] = owners
+
+    return await make_api_request(ctx, "post", "/api/v1/dataset/", data=payload)
+
+
+def main():
+    """Main entry point for the superset-mcp CLI."""
     logger.info("Starting Superset MCP server...")
     mcp.run()
+
+
+if __name__ == "__main__":
+    main()
+
+
+if __name__ == "__main__":
+    main()
