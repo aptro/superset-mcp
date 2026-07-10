@@ -52,8 +52,10 @@ It includes tools for:
 Each tool follows a consistent naming convention: superset_<category>_<action>
 """
 
-# Load environment variables from .env file
-load_dotenv()
+# Load environment variables from .env file (explicit path so it resolves
+# regardless of the process cwd, e.g. when launched by Claude Desktop via
+# `mcp install main.py`, which doesn't run with cwd set to this directory)
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 # Constants
 SUPERSET_BASE_URL = os.getenv("SUPERSET_BASE_URL", "http://localhost:8088")
