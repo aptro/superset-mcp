@@ -1183,6 +1183,54 @@ async def superset_dataset_create(
     return await make_api_request(ctx, "post", "/api/v1/dataset/", data=payload)
 
 
+@mcp.tool()
+@requires_auth
+@handle_api_errors
+async def superset_dataset_update(
+    ctx: Context, dataset_id: int, data: Dict[str, Any]
+) -> Dict[str, Any]:
+    """
+    Update an existing dataset
+
+    Makes a request to the /api/v1/dataset/{id} PUT endpoint to update
+    dataset properties (e.g. table_name, description, owners, columns, metrics).
+
+    Args:
+        dataset_id: ID of the dataset to update
+        data: Data to update, can include table_name, description, owners, columns, metrics, etc.
+
+    Returns:
+        A dictionary with the updated dataset information
+    """
+    return await make_api_request(
+        ctx, "put", f"/api/v1/dataset/{dataset_id}", data=data
+    )
+
+
+@mcp.tool()
+@requires_auth
+@handle_api_errors
+async def superset_dataset_delete(ctx: Context, dataset_id: int) -> Dict[str, Any]:
+    """
+    Delete a dataset
+
+    Makes a request to the /api/v1/dataset/{id} DELETE endpoint to remove a dataset.
+    This operation is permanent and cannot be undone.
+
+    Args:
+        dataset_id: ID of the dataset to delete
+
+    Returns:
+        A dictionary with deletion confirmation message
+    """
+    response = await make_api_request(ctx, "delete", f"/api/v1/dataset/{dataset_id}")
+
+    if not response.get("error"):
+        return {"message": f"Dataset {dataset_id} deleted successfully"}
+
+    return response
+
+
 # ===== SQL Lab Tools =====
 
 
