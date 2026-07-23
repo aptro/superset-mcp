@@ -11,6 +11,7 @@ from typing import (
 )
 import os
 import httpx
+import rison
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import wraps
@@ -269,6 +270,39 @@ async def get_csrf_token(ctx: Context) -> Optional[str]:
         return None
 
 
+def build_list_query_params(
+    filters: Optional[List[Dict[str, Any]]] = None,
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
+    order_column: Optional[str] = None,
+    order_direction: Optional[str] = None,
+) -> Optional[Dict[str, str]]:
+    """
+    Build the `params` dict for a Superset FAB list endpoint (GET
+    /api/v1/{chart,dashboard,dataset}/), Rison-encoding filters/pagination/
+    ordering into the `q` query parameter the way Superset's own web UI does.
+
+    Returns None (no params at all) when every argument is None, so callers
+    that don't need filtering keep the exact same request as before this was
+    added - i.e. Superset's default first page/sort.
+    """
+    q: Dict[str, Any] = {}
+    if filters:
+        q["filters"] = filters
+    if page is not None:
+        q["page"] = page
+    if page_size is not None:
+        q["page_size"] = page_size
+    if order_column is not None:
+        q["order_column"] = order_column
+    if order_direction is not None:
+        q["order_direction"] = order_direction
+
+    if not q:
+        return None
+    return {"q": rison.dumps(q)}
+
+
 async def make_api_request(
     ctx: Context,
     method: str,
@@ -522,17 +556,46 @@ async def superset_auth_authenticate_user(
 @mcp.tool()
 @requires_auth
 @handle_api_errors
-async def superset_dashboard_list(ctx: Context) -> Dict[str, Any]:
+async def superset_dashboard_list(
+    ctx: Context,
+    filters: Optional[List[Dict[str, Any]]] = None,
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
+    order_column: Optional[str] = None,
+    order_direction: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Get a list of dashboards from Superset
 
-    Makes a request to the /api/v1/dashboard/ endpoint to retrieve all dashboards
-    the current user has access to view. Results are paginated.
+    Makes a request to the /api/v1/dashboard/ endpoint to retrieve dashboards
+    the current user has access to view. Without any arguments, returns
+    Superset's default first page (matches the tool's old, unfilterable
+    behavior) - the response's `count` field tells you the *total* number of
+    dashboards, which can be far larger than what's returned in `result`.
+
+    Args:
+        filters: List of filter dicts, e.g.
+            [{"col": "dashboard_title", "opr": "ct", "value": "sales"}]
+            to search by name (same as the "Name" search box on the
+            Dashboards page). Searchable columns: created_by, changed_by,
+            dashboard_title, id, uuid, editors, viewers, published, slug,
+            description, tags. Common `opr` values: `eq` (equals), `ct`
+            (contains - use this for free-text search), `in` (value is a
+            list). `published` is a bool filter, e.g.
+            {"col": "published", "opr": "eq", "value": true}.
+        page: Zero-indexed page number.
+        page_size: Number of results per page (Superset default is 20).
+        order_column: Column to sort by, e.g. "dashboard_title" or
+            "changed_on_delta_humanized".
+        order_direction: "asc" or "desc".
 
     Returns:
         A dictionary containing dashboard data including id, title, url, and metadata
     """
-    return await make_api_request(ctx, "get", "/api/v1/dashboard/")
+    params = build_list_query_params(
+        filters, page, page_size, order_column, order_direction
+    )
+    return await make_api_request(ctx, "get", "/api/v1/dashboard/", params=params)
 
 
 @mcp.tool()
@@ -639,17 +702,50 @@ async def superset_dashboard_delete(ctx: Context, dashboard_id: int) -> Dict[str
 @mcp.tool()
 @requires_auth
 @handle_api_errors
-async def superset_chart_list(ctx: Context) -> Dict[str, Any]:
+async def superset_chart_list(
+    ctx: Context,
+    filters: Optional[List[Dict[str, Any]]] = None,
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
+    order_column: Optional[str] = None,
+    order_direction: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Get a list of charts from Superset
 
-    Makes a request to the /api/v1/chart/ endpoint to retrieve all charts
-    the current user has access to view. Results are paginated.
+    Makes a request to the /api/v1/chart/ endpoint to retrieve charts the
+    current user has access to view. Without any arguments, returns
+    Superset's default first page (matches the tool's old, unfilterable
+    behavior) - the response's `count` field tells you the *total* number of
+    charts, which can be far larger than what's returned in `result`.
+
+    Args:
+        filters: List of filter dicts, e.g.
+            [{"col": "slice_name", "opr": "ct", "value": "revenue"}]
+            to search by name (same as the "Name" search box on the Charts
+            page). Searchable columns: created_by, changed_by,
+            last_saved_at, last_saved_by, datasource_id, datasource_name,
+            datasource_type, description, id, uuid, editors, dashboards,
+            slice_name, viz_type, tags. Common `opr` values: `eq` (equals -
+            use for datasource_id/viz_type), `ct` (contains - use for
+            free-text search), `in` (value is a list). To filter by dataset
+            or dashboard, use `datasource_id`/`dashboards` with `eq`/`in`
+            and the numeric id(s) - `superset_dashboard_get_by_id`'s
+            `charts` field or `superset_dataset_get_by_id`'s `id` give you
+            those ids.
+        page: Zero-indexed page number.
+        page_size: Number of results per page (Superset default is 20).
+        order_column: Column to sort by, e.g. "slice_name" or
+            "changed_on_delta_humanized".
+        order_direction: "asc" or "desc".
 
     Returns:
         A dictionary containing chart data including id, slice_name, viz_type, and datasource info
     """
-    return await make_api_request(ctx, "get", "/api/v1/chart/")
+    params = build_list_query_params(
+        filters, page, page_size, order_column, order_direction
+    )
+    return await make_api_request(ctx, "get", "/api/v1/chart/", params=params)
 
 
 @mcp.tool()
@@ -1112,17 +1208,48 @@ async def superset_database_validate_parameters(
 @mcp.tool()
 @requires_auth
 @handle_api_errors
-async def superset_dataset_list(ctx: Context) -> Dict[str, Any]:
+async def superset_dataset_list(
+    ctx: Context,
+    filters: Optional[List[Dict[str, Any]]] = None,
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
+    order_column: Optional[str] = None,
+    order_direction: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Get a list of datasets from Superset
 
-    Makes a request to the /api/v1/dataset/ endpoint to retrieve all datasets
-    the current user has access to view. Results are paginated.
+    Makes a request to the /api/v1/dataset/ endpoint to retrieve datasets
+    the current user has access to view. Without any arguments, returns
+    Superset's default first page (matches the tool's old, unfilterable
+    behavior) - the response's `count` field tells you the *total* number of
+    datasets, which can be far larger than what's returned in `result`.
+
+    Args:
+        filters: List of filter dicts, e.g.
+            [{"col": "table_name", "opr": "ct", "value": "sales"}]
+            to search by name (same as the "Name" search box on the
+            Datasets page). Searchable columns: id, uuid, database,
+            editors, catalog, schema, sql, table_name, created_by,
+            changed_by. Common `opr` values: `eq` (equals - use for
+            database/schema), `ct` (contains - use for free-text search),
+            `in` (value is a list). `database` filters by numeric
+            database_id (see `superset_database_list`); there's no direct
+            column for virtual vs. physical - check `kind`/`sql` on each
+            result instead.
+        page: Zero-indexed page number.
+        page_size: Number of results per page (Superset default is 20).
+        order_column: Column to sort by, e.g. "table_name" or
+            "changed_on_delta_humanized".
+        order_direction: "asc" or "desc".
 
     Returns:
         A dictionary containing dataset information including id, table_name, and database
     """
-    return await make_api_request(ctx, "get", "/api/v1/dataset/")
+    params = build_list_query_params(
+        filters, page, page_size, order_column, order_direction
+    )
+    return await make_api_request(ctx, "get", "/api/v1/dataset/", params=params)
 
 
 @mcp.tool()
